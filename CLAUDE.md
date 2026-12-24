@@ -12,7 +12,7 @@ Build and run instructions are in the README; each file's role and pitfalls are 
 say -v Yuna "안녕하세요. 자막 테스트입니다."   # If captions appear, it works
 ```
 
-Unit tests live in `Tests/TextizeTests` (Swift Testing, `make test`). They cover the pure logic only: `CaptionModel`, `SentenceSplitter`, `Settings`, `MenuState`, and the string catalog (every `L()` key present in all 6 languages, no dead keys). Audio capture, recognition, translation and the overlay are verified by hand.
+Unit tests live in `Tests/TextizeTests` (Swift Testing, `make test`). They cover the pure logic only: `CaptionModel`, `CaptureSupervisor` (output device switching), `SentenceSplitter`, `Settings`, `MenuState`, and the string catalog (every `L()` key present in all 6 languages, no dead keys). Audio capture, recognition, translation and the overlay are verified by hand.
 
 ## Release
 
@@ -27,6 +27,7 @@ Unit tests live in `Tests/TextizeTests` (Swift Testing, `make test`). They cover
 
 ## Rules
 
+- Never open or close the capture (`AudioDeviceStop` etc.) on the queue that runs the audio IO callback. It deadlocks against the Core Audio IO thread when the output device changes. All of it goes through `CaptureSupervisor` on its own queue.
 - The menu bar menu must not observe the caption model directly (`MenuState`). If it does, the menu is rebuilt on every caption update and any open submenu closes.
 - Look up UI strings only via `L("…")` and put all 6 languages (en·ko·ja·es·fr·de) in `Localizable.xcstrings` (include English explicitly so that en.lproj is generated).
   Adding a language is just adding it to the catalog and adding a case to `AppLanguage`. A run without `.lproj` (`swift run`) shows English only.

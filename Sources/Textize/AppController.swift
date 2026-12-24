@@ -15,6 +15,8 @@ final class AppController: ObservableObject {
     private var capture: SystemAudioCapture?
     private var transcriber: LiveTranscriber?
     private var startTask: Task<Void, Never>?
+    /// 시작·정지할 때마다 늘어난다. 기다리는 사이에 값이 바뀌었으면 더 새로운 요청이 있다는 뜻이므로 옛 작업은 물러난다.
+    private var generation = 0
     private var cancellables: Set<AnyCancellable> = []
     private var previousLocaleIdentifier: String
 
@@ -124,21 +126,28 @@ final class AppController: ObservableObject {
         if model.isRunning || startTask != nil {
             Task { await stop() }
         } else {
-            startTask = Task { await start() }
+            beginStart()
         }
+    }
+
+    private func beginStart() {
+        generation += 1
+        let id = generation
+        startTask = Task { await start(id) }
     }
 
     private func restartIfRunning() {
+        Log.info("restart requested running=\(model.isRunning) starting=\(startTask != nil)")
         guard model.isRunning || startTask != nil else { return }
         Task {
-            await stop()
-            startTask = Task { await start() }
+            let id = await stop()
+            if id == generation { beginStart() }
         }
     }
 
-    func start() async {
-        guard !model.isRunning else { return }
-        defer { startTask = nil }
+    private func start(_ id: Int) async {
+        guard id == generation else { return }
+        defer { if id == generation { startTask = nil } }
         model.beginSession()
         model.status = L("Starting…")
         // "자막 시작"은 자막을 보겠다는 뜻이므로, 숨겨 둔(또는 자동으로 감춰진) 창을 다시 보인다.
@@ -153,7 +162,7 @@ final class AppController: ObservableObject {
             try await transcriber.start(locale: Locale(identifier: settings.localeIdentifier))
         } catch {
             Log.error("transcriber start failed: \(error)")
-            model.status = L("Failed to start: \(error.localizedDescription)")
+            if id == generation { model.status = L("Failed to start: \(error.localizedDescription)") }
             await transcriber.stop()
             return
         }
@@ -163,7 +172,7 @@ final class AppController: ObservableObject {
         var attempt = 0
         while true {
             attempt += 1
-            if Task.isCancelled { await transcriber.stop(); return }
+            if id != generation { await transcriber.stop(); return }
             do {
                 try await capture.start()
                 Log.info("capture started (attempt \(attempt))")
@@ -171,25 +180,42 @@ final class AppController: ObservableObject {
             } catch {
                 Log.error("capture start failed (attempt \(attempt)): \(error)")
                 await capture.stop()
+                guard id == generation else { continue }
                 model.status = L("Allow Textize under System Settings > Privacy & Security > Screen & System Audio Recording (System Audio Recording Only). (\(error.localizedDescription))")
                 try? await Task.sleep(for: .seconds(3))
             }
         }
 
+        // 캡처를 여는 데 몇 초가 걸리기도 한다. 그 사이에 정지했으면 방금 연 것을 닫고 물러난다.
+        guard id == generation else {
+            await capture.stop()
+            await transcriber.stop()
+            return
+        }
         self.transcriber = transcriber
         self.capture = capture
         model.isRunning = true
         model.status = ""
+        Log.info("session running")
     }
 
-    func stop() async {
+    /// 이 정지 요청의 generation을 돌려준다.
+    @discardableResult
+    func stop() async -> Int {
+        generation += 1
+        let id = generation
         startTask?.cancel()
+        startTask = nil
+        let (capture, transcriber) = (capture, transcriber)
+        self.capture = nil
+        self.transcriber = nil
         await capture?.stop()
         await transcriber?.stop()
-        capture = nil
-        transcriber = nil
-        model.isRunning = false
-        model.volatileSentences = []
+        if id == generation {
+            model.isRunning = false
+            model.volatileSentences = []
+        }
+        return id
     }
 
     private func wire(capture: SystemAudioCapture, transcriber: LiveTranscriber) {
@@ -212,10 +238,11 @@ final class AppController: ObservableObject {
             Task { @MainActor in self?.model.status = L("Recognition error: \(e.localizedDescription)") }
         }
         capture.onBuffer = { [weak transcriber] buf in transcriber?.feed(buf) }
-        capture.onStop = { [weak self] e in
+        capture.onInterruption = { [weak self, weak capture] e in
+            if let e { Log.error("capture interrupted: \(e)") } else { Log.info("capture recovered") }
             Task { @MainActor in
-                self?.model.status = L("Capture stopped: \(e?.localizedDescription ?? L("unknown"))")
-                self?.restartIfRunning()
+                guard let self, let capture, self.capture === capture else { return }
+                self.model.status = e.map { L("Capture stopped: \($0.localizedDescription)") } ?? ""
             }
         }
     }
